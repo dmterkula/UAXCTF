@@ -23,12 +23,14 @@ class CoachReplyQueueController(val coachReplyQueueService: CoachReplyQueueServi
         @RequestParam(value = "season", required = true) season: String,
         @RequestParam(value = "startDate", required = false) startDate: Date?,
         @RequestParam(value = "endDate", required = false) endDate: Date?,
-        @RequestParam(value = "team", required = false) team: String?
+        @RequestParam(value = "team", required = false) team: String?,
+        /** Adds pace/effort/pain/bright-spot flags, and includes flagged logs that have no note. */
+        @RequestParam(value = "includeFlags", required = false, defaultValue = "false") includeFlags: Boolean
     ): CoachReplyQueueResponse {
         val end = endDate ?: Date.valueOf(LocalDate.now())
         val start = startDate ?: Date.valueOf(end.toLocalDate().minusDays(14))
 
-        return coachReplyQueueService.getReplyQueue(coachUsername, season, start, end, team)
+        return coachReplyQueueService.getReplyQueue(coachUsername, season, start, end, team, includeFlags)
     }
 
     @RequestMapping(value = ["xc/coach/reply-queue/dismiss"], method = [RequestMethod.POST])
