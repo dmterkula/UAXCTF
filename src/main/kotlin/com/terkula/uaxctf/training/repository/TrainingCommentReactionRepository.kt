@@ -12,4 +12,7 @@ interface TrainingCommentReactionRepository : CrudRepository<TrainingCommentReac
 
     @Transactional
     fun deleteByCommentUuidAndReactorUsernameAndEmoji(commentUuid: String, reactorUsername: String, emoji: String): Int
+
+    @Transactional
+    fun deleteByCommentUuid(commentUuid: String): Int
 }

@@ -3,6 +3,8 @@ package com.terkula.uaxctf.training.repository
 import com.terkula.uaxctf.training.model.TrainingComment
 import org.springframework.data.repository.CrudRepository
 import org.springframework.stereotype.Repository
+import org.springframework.transaction.annotation.Transactional
+import java.sql.Timestamp
 
 @Repository
 interface TrainingCommentRepository : CrudRepository<TrainingComment, Int> {
@@ -17,5 +19,13 @@ interface TrainingCommentRepository : CrudRepository<TrainingComment, Int> {
     fun findByTrainingEntityUuidIn(trainingEntityUuids: List<String>): List<TrainingComment>
 
     fun deleteByTrainingEntityUuid(trainingEntityUuid: String): List<TrainingComment>
+
+    fun findByUuid(uuid: String): TrainingComment?
+
+    /** A coach's own recent comments, so a mistaken reply can be found again and fixed. */
+    fun findByMadeByAndTimestampAfterOrderByTimestampDesc(madeBy: String, after: Timestamp): List<TrainingComment>
+
+    @Transactional
+    fun deleteByUuid(uuid: String): Int
 
 }
