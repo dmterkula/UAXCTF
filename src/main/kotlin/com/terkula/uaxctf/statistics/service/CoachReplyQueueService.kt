@@ -20,6 +20,9 @@ import com.terkula.uaxctf.statistics.request.DismissReplyQueueItemRequest
 import com.terkula.uaxctf.statistics.response.CoachReplyQueueActionResponse
 import com.terkula.uaxctf.statistics.response.CoachReplyQueueItem
 import com.terkula.uaxctf.statistics.response.CoachReplyQueueResponse
+import com.terkula.uaxctf.statistics.response.ReplyQueueFlag
+import com.terkula.uaxctf.statistics.response.ReplyQueueFlagCode
+import com.terkula.uaxctf.statistics.response.ReplyQueueFlagKind
 import com.terkula.uaxctf.statistics.response.ReplyQueuePriority
 import com.terkula.uaxctf.statistics.response.ReplyQueueType
 import com.terkula.uaxctf.training.model.TrainingComment
@@ -64,7 +67,7 @@ private val NON_ANSWERS = setOf(
  * than prefix-based on purpose -- a real question like "no idea how to pace this, help?" starts
  * with "no" and must not be swallowed.
  */
-private fun String?.isMeaningful(): Boolean {
+internal fun String?.isMeaningful(): Boolean {
     if (this == null) return false
     val normalized = this.trim()
         .lowercase()
@@ -73,7 +76,7 @@ private fun String?.isMeaningful(): Boolean {
     return normalized !in NON_ANSWERS
 }
 
-private fun String?.meaningfulOrNull(): String? = if (this.isMeaningful()) this!!.trim() else null
+internal fun String?.meaningfulOrNull(): String? = if (this.isMeaningful()) this!!.trim() else null
 
 @Service
 class CoachReplyQueueService(
@@ -93,7 +96,8 @@ class CoachReplyQueueService(
     val trackMeetRepository: TrackMeetRepository,
     val trackMeetLogRepository: TrackMeetLogRepository,
     val liftingService: LiftingService,
-    val liftingRecordRepository: LiftingRecordRepository
+    val liftingRecordRepository: LiftingRecordRepository,
+    val replyQueueFlagService: ReplyQueueFlagService
 ) {
 
     /**
@@ -117,6 +121,9 @@ class CoachReplyQueueService(
         val canReplyInline: Boolean = true,
         /** Extra athlete-authored text that counts as "said something" (meet reflections). */
         val extraAthleteContent: List<String?> = emptyList(),
+        /** Training runs only: what the athlete actually ran, for the pace and distance flags. */
+        val runAvgPace: String? = null,
+        val runDistance: Double? = null,
         /** Parent activity, passed through so the client can open the record's real screen. */
         val trainingRun: TrainingRun? = null,
         val crossTraining: CrossTrainingDTO? = null,
@@ -129,13 +136,19 @@ class CoachReplyQueueService(
      * Every log in the window is read with a handful of batched queries rather than by walking
      * the training dashboard per runner -- the dashboard costs several queries per athlete, which
      * put this endpoint into the minutes for a full roster.
+     *
+     * With [includeFlags], every unanswered log is also checked for pace, effort, pain and
+     * bright-spot flags (see [ReplyQueueFlagService]), and a log with no note still makes the
+     * queue when it carries a flag. Silent logs whose only flags are bright spots are capped per
+     * day so a big workout day doesn't bury everything else.
      */
     fun getReplyQueue(
         coachUsername: String,
         season: String,
         startDate: Date,
         endDate: Date,
-        team: String?
+        team: String?,
+        includeFlags: Boolean = false
     ): CoachReplyQueueResponse {
 
         val roster = loadRoster(season, startDate, team)
@@ -170,10 +183,27 @@ class CoachReplyQueueService(
 
         val today = LocalDate.now()
 
-        val items = candidates
+        val unanswered = candidates
             .filter { it.entityUuid !in dismissedUuids }
             .filter { !hasCoachResponded(it, commentsByEntity[it.entityUuid].orEmpty(), coachUsernames) }
-            .filter { hasAthleteContent(it, commentsByEntity[it.entityUuid].orEmpty(), coachUsernames) }
+
+        val flagConfig = if (includeFlags) replyQueueFlagService.loadConfig(team) else null
+        val flagsByEntity: Map<String, List<ReplyQueueFlag>> = if (flagConfig != null) {
+            replyQueueFlagService.computeFlags(unanswered.map { it.toFlagInput() }, season, flagConfig)
+        } else {
+            emptyMap()
+        }
+
+        val withContent = unanswered.filter {
+            hasAthleteContent(it, commentsByEntity[it.entityUuid].orEmpty(), coachUsernames)
+        }
+        val qualifying = if (flagConfig != null) {
+            withContent + silentFlagged(unanswered - withContent.toSet(), flagsByEntity, flagConfig.brightSpotDailyCap)
+        } else {
+            withContent
+        }
+
+        val items = qualifying
             .map { candidate ->
                 val comments = commentsByEntity[candidate.entityUuid].orEmpty()
                 val athleteComments = comments.filter { it.madeBy !in coachUsernames }
@@ -199,7 +229,8 @@ class CoachReplyQueueService(
                     crossTraining = candidate.crossTraining,
                     liftingActivity = candidate.liftingActivity,
                     workout = candidate.workout,
-                    meet = candidate.meet
+                    meet = candidate.meet,
+                    flags = if (includeFlags) flagsByEntity[candidate.entityUuid].orEmpty() else null
                 )
             }
             // Most urgent first, then oldest-waiting, so the backlog surfaces above today's logs.
@@ -213,8 +244,62 @@ class CoachReplyQueueService(
             items = items,
             totalCount = items.size,
             countsByType = items.groupingBy { it.type }.eachCount(),
-            highPriorityCount = items.count { it.priority == ReplyQueuePriority.HIGH }
+            highPriorityCount = items.count { it.priority == ReplyQueuePriority.HIGH },
+            attentionCount = if (includeFlags) items.count { item -> item.flags.orEmpty().any { it.kind == ReplyQueueFlagKind.ATTENTION } } else null,
+            brightSpotCount = if (includeFlags) items.count { item -> item.flags.orEmpty().any { it.kind == ReplyQueueFlagKind.BRIGHT_SPOT } } else null
         )
+    }
+
+    private fun Candidate.toFlagInput() = FlagInput(
+        entityUuid = entityUuid,
+        type = type,
+        runnerId = runner.id,
+        date = date,
+        effortLevel = effortLevel,
+        painLevel = painLevel,
+        painNotes = painNotes,
+        trainingRun = trainingRun,
+        runAvgPace = runAvgPace,
+        runDistance = runDistance,
+        workoutUuid = workout?.uuid
+    )
+
+    /**
+     * Logs with no athlete note that still deserve a look. Any ATTENTION flag always qualifies.
+     * Bright-spot-only logs are capped at [dailyCap] per day, strongest first, so a day where half
+     * the team hit their splits surfaces the standouts instead of the whole roster.
+     */
+    private fun silentFlagged(
+        silent: List<Candidate>,
+        flagsByEntity: Map<String, List<ReplyQueueFlag>>,
+        dailyCap: Int
+    ): List<Candidate> {
+        val flagged = silent.filter { flagsByEntity[it.entityUuid].orEmpty().isNotEmpty() }
+        val (attention, brightOnly) = flagged.partition { candidate ->
+            flagsByEntity[candidate.entityUuid].orEmpty().any { it.kind == ReplyQueueFlagKind.ATTENTION }
+        }
+
+        val brightRank = listOf(
+            ReplyQueueFlagCode.AHEAD_OF_TARGET,
+            ReplyQueueFlagCode.WORKOUT_NAILED,
+            ReplyQueueFlagCode.FITNESS_SIGNAL,
+            ReplyQueueFlagCode.LONGEST_RUN
+        )
+        val cappedBright = brightOnly
+            .groupBy { it.date }
+            .flatMap { (_, sameDay) ->
+                sameDay.sortedWith(
+                    compareBy<Candidate> { candidate ->
+                        flagsByEntity[candidate.entityUuid].orEmpty().minOf { flag ->
+                            brightRank.indexOf(flag.code).let { if (it < 0) brightRank.size else it }
+                        }
+                    }.thenByDescending { candidate ->
+                        flagsByEntity[candidate.entityUuid].orEmpty().maxOf { it.magnitude ?: 0.0 }
+                    }
+                ).take(dailyCap)
+            }
+
+        return attention + cappedBright
     }
 
     /**
@@ -279,6 +364,8 @@ class CoachReplyQueueService(
                     painLevel = record.painLevel,
                     painNotes = record.painNotes,
                     coachNotes = record.coachNotes,
+                    runAvgPace = record.avgPace,
+                    runDistance = record.distance,
                     trainingRun = run
                 )
             }

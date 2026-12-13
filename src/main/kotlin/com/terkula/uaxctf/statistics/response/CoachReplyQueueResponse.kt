@@ -71,15 +71,57 @@ data class CoachReplyQueueItem(
     val crossTraining: CrossTrainingDTO? = null,
     val liftingActivity: LiftingActivityDTO? = null,
     val workout: WorkoutResponseDTO? = null,
-    val meet: Meet? = null
+    val meet: Meet? = null,
+    /**
+     * Only present when the queue is requested with includeFlags=true. Empty means the log was
+     * checked and nothing stood out.
+     */
+    val flags: List<ReplyQueueFlag>? = null
 )
 
+/** Whether a flag is a reason to check in or a reason to celebrate. */
+object ReplyQueueFlagKind {
+    const val ATTENTION = "ATTENTION"
+    const val BRIGHT_SPOT = "BRIGHT_SPOT"
+}
+
+object ReplyQueueFlagCode {
+    // ATTENTION
+    const val PACE_FAST = "PACE_FAST"
+    const val PACE_SLOW = "PACE_SLOW"
+    const val EFFORT_HIGH = "EFFORT_HIGH"
+    const val PAIN = "PAIN"
+    const val INJURY = "INJURY"
+    // BRIGHT_SPOT
+    const val WORKOUT_NAILED = "WORKOUT_NAILED"
+    const val AHEAD_OF_TARGET = "AHEAD_OF_TARGET"
+    const val FITNESS_SIGNAL = "FITNESS_SIGNAL"
+    const val LONGEST_RUN = "LONGEST_RUN"
+}
+
+/**
+ * Something notable about one log. [detail] is a ready-to-read sentence such as
+ * "7:05/mi vs range 7:40–8:20 (8% faster than the fast end)"; [magnitude] ranks flags of the
+ * same code against each other (percent off pace, pain level, miles added).
+ */
+data class ReplyQueueFlag(
+    val code: String,
+    val kind: String,
+    val detail: String,
+    val magnitude: Double? = null
+)
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
 data class CoachReplyQueueResponse(
     val items: List<CoachReplyQueueItem>,
     val totalCount: Int,
     /** Counts keyed by [ReplyQueueType], for the filter chips' badges. */
     val countsByType: Map<String, Int>,
-    val highPriorityCount: Int
+    val highPriorityCount: Int,
+    /** includeFlags=true only: items carrying at least one ATTENTION flag. */
+    val attentionCount: Int? = null,
+    /** includeFlags=true only: items carrying at least one BRIGHT_SPOT flag. */
+    val brightSpotCount: Int? = null
 )
 
 data class CoachReplyQueueActionResponse(
