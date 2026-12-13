@@ -14,5 +14,7 @@ interface XcPreMeetLogRepository: CrudRepository<PreMeetLog, Int> {
 
     fun findByRunnerId(runnerId: Int): List<PreMeetLog>
 
+    fun findByUuid(uuid: String): List<PreMeetLog>
+
     fun findByMeetIdAndRunnerId(meetId: String, runnerId: Int): List<PreMeetLog>
 }
